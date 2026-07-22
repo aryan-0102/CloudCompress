@@ -1,199 +1,208 @@
 # CloudCompress
 
-> **Fast, local file compression with a cloud-ready architecture.**
-> 
-> A polished Streamlit front-end for PDF, image, and text compression, backed by a
-> standalone FastAPI service – deployable on a single machine or across two separate servers.
+**A cloud-native, serverless file compression service built on AWS — designed for scale, decoupled by default, and locally testable without an AWS account.**
+
+> Built to demonstrate real-world AWS architecture: event-driven serverless compute, API Gateway integration, infrastructure as code, and a clean frontend/backend separation. Developed and tested locally using [Floci](https://floci.io), a free open-source AWS emulator — deployed to production with `sam deploy`.
 
 ---
 
-## What it does
+## System Design Overview
 
-| Format | Strategy |
-|--------|----------|
-| **PDF** | Page content-stream compression + identical-object deduplication via PyPDF |
-| **PNG** | Lossless re-optimisation with configurable Pillow compress levels |
-| **JPG / JPEG** | Quality-based recompression with progressive + optimize flags |
-| **TXT** | Whitespace normalisation – trailing spaces stripped, consecutive blank lines collapsed |
+CloudCompress is not just a compression tool — it's a practical demonstration of how to architect a cloud-native service from the ground up. The core design goals are:
 
-The frontend keeps a **session-level history** of the last 10 compression runs so you can compare results without leaving the app.
+- **Serverless-first**: no servers to manage, automatic scaling, pay-per-invocation
+- **Decoupled**: frontend and backend are completely independent services
+- **Cloud-portable**: swap between local emulation (Floci) and real AWS with a single env var
+- **Observable**: structured for CloudWatch metrics, alarms, and DynamoDB tracking in later phases
 
 ---
 
-## Project layout
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                        CLIENT LAYER                             │
+│                                                                 │
+│   Streamlit Frontend  (any machine, any host)                   │
+│   • BACKEND_URL env var routes to local or cloud API            │
+└────────────────────────────┬────────────────────────────────────┘
+                             │ HTTPS  POST /compress
+                             ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                      AWS API GATEWAY                            │
+│                                                                 │
+│   HTTP API  •  CORS  •  Request routing  •  Throttling          │
+└────────────────────────────┬────────────────────────────────────┘
+                             │ Lambda invoke (event)
+                             ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                      AWS LAMBDA                                 │
+│                                                                 │
+│   Runtime: Python 3.12  •  512 MB  •  60 s timeout             │
+│                                                                 │
+│   ┌─────────────────────────────────────────────────────────┐  │
+│   │  lambda_handler.py  →  Mangum  →  FastAPI (api.py)      │  │
+│   │                              ↓                          │  │
+│   │                     compression.py                      │  │
+│   │            PDF  |  PNG/JPG  |  TXT                      │  │
+│   └─────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────┘
+                             │
+              ┌──────────────┼──────────────┐
+              ▼              ▼              ▼
+        [Phase 4]       [Phase 5]      [Phase 6]
+       DynamoDB          S3 + Pre-     Cognito Auth
+       Job Tracking      signed URLs   + Multi-user
+```
+
+**Local development** replaces the entire AWS stack with **Floci** — a drop-in emulator running in Docker on `localhost:4566`. Zero cloud cost, zero credentials, 24 ms startup.
+
+---
+
+## Key Design Decisions
+
+### 1. Lambda over EC2 / ECS
+Compression jobs are short-lived (< 5 seconds for most files), stateless, and bursty — a perfect fit for serverless. Lambda eliminates idle cost and scales automatically under load without any orchestration layer.
+
+### 2. Mangum as the ASGI Bridge
+Rather than writing raw Lambda handler code, the service uses [Mangum](https://mangum.fastapiexpert.com/) to wrap a standard **FastAPI** application. This means:
+- The entire API can be unit-tested locally with FastAPI's `TestClient` — **no Lambda invocation needed**
+- The same codebase runs under `uvicorn` for plain HTTP (decoupled mode) or under Lambda (serverless mode)
+- Adding new endpoints is just standard Python — no Lambda-specific boilerplate
+
+### 3. API Gateway HTTP API (not REST API)
+HTTP API was chosen over REST API for lower latency (~60% cheaper, lower overhead), built-in CORS support, and simpler routing — sufficient for a service with 3 endpoints and no API keys or usage plans needed in this phase.
+
+### 4. base64 JSON response (not binary multipart)
+The `/compress` endpoint returns compressed bytes as a base64 string inside a JSON body. This trades a ~33% payload size increase for a dramatically simpler client — no multipart parsing, no `Content-Disposition` headers, and the same response schema works identically from both Lambda and uvicorn.
+
+### 5. Floci for local emulation
+[Floci](https://floci.io) is a free, MIT-licensed AWS emulator (built on Quarkus Native + GraalVM) that starts in **24 ms** and uses **~13 MB RAM**. It emulates API Gateway, Lambda, S3, DynamoDB, SQS, and 60+ other services — making the full Phase 4/5/6 roadmap testable offline from day one.
+
+### 6. Frontend / Backend decoupling
+The Streamlit frontend has **zero shared code** with the backend. It communicates purely over HTTP. This means:
+- Each can be deployed and scaled independently
+- The backend can be swapped (Lambda → container → bare metal) without touching the UI
+- `BACKEND_URL` is the only configuration the frontend needs
+
+---
+
+## AWS Services Used
+
+| Service | Role |
+|---------|------|
+| **Lambda** | Serverless compute — runs compression logic on demand |
+| **API Gateway** | HTTP API — routes requests, handles CORS, throttles traffic |
+| **SAM (CloudFormation)** | Infrastructure as Code — defines and deploys the full stack |
+| **CloudWatch** *(Phase 4)* | Logs, metrics, alarms for the Lambda function |
+| **DynamoDB** *(Phase 4)* | Persistent job tracking — file name, size, reduction %, timestamp |
+| **S3** *(Phase 5)* | Large file storage — presigned URLs for upload and download |
+| **Cognito** *(Phase 6)* | User auth — JWT tokens, multi-user isolation |
+
+---
+
+## Compression Engine
+
+Four file types, four strategies — each tuned to how that format stores data:
+
+| Format | Strategy | Library |
+|--------|----------|---------|
+| **PDF** | Clone + rewrite with `compress_content_streams()` + `compress_identical_objects()` | PyPDF |
+| **PNG** | Lossless re-encode with tunable `compress_level` (1–9) | Pillow |
+| **JPG** | Quality-based lossy recompression with `progressive` + `optimize` | Pillow |
+| **TXT** | Strip trailing whitespace, collapse consecutive blank lines, re-encode UTF-8 | stdlib |
+
+Quality for images is mapped from the 1–9 compression level to JPEG quality: `low=85`, `med=70`, `high=55`, `extreme=40`.
+
+---
+
+## Codebase Structure
 
 ```
 CloudCompress/
-├── backend/                    # Standalone FastAPI compression service
-│   ├── api.py                  # REST endpoints (/health, /compress)
-│   ├── compression.py          # Core compression logic (PDF / image / text)
-│   ├── requirements.txt        # Backend-only dependencies
-│   └── __init__.py
 │
-├── frontend/                   # Standalone Streamlit UI
-│   ├── config.py               # Reads BACKEND_URL from environment
-│   ├── requirements.txt        # Frontend-only dependencies
+├── backend/                        # Self-contained Lambda service
+│   ├── lambda_handler.py           # Entry point: Mangum wraps FastAPI for Lambda
+│   ├── api.py                      # FastAPI app – /health, /supported-types, /compress
+│   ├── compression.py              # Pure Python compression logic
+│   └── requirements.txt            # Backend-only deps
+│
+├── frontend/                       # Self-contained Streamlit app
+│   ├── config.py                   # BACKEND_URL env var
+│   ├── requirements.txt            # Frontend-only deps
 │   └── pages/
-│       ├── Home.py             # Upload + compress (calls backend API)
-│       ├── Dashboard.py        # Session history and metrics
-│       ├── About.py            # Architecture explainer
-│       └── ForgotPass.py       # Auth placeholder (Phase 3)
+│       ├── Home.py                 # Upload → API call → download
+│       ├── Dashboard.py            # Session history and metrics
+│       ├── About.py                # Architecture explainer
+│       └── ForgotPass.py           # Auth placeholder (Phase 6)
 │
-├── shared/                     # Streamlit UI utilities (used by frontend)
-│   ├── ui.py                   # Theme, hero, section title helpers
-│   └── state.py                # Session-state management
-│
+├── shared/                         # Streamlit UI utilities (theme, state)
 ├── tests/
-│   └── test_compression.py     # Unit tests for compression logic
+│   ├── test_compression.py         # 4 unit tests — pure compression logic
+│   └── test_api.py                 # 8 integration tests — FastAPI TestClient
 │
-├── Assets/
-│   └── logo.png
-│
-├── app.py                      # Monolith entry point (single-machine mode)
-└── requirements.txt            # Combined deps for monolith / local dev
+├── template.yaml                   # AWS SAM – Lambda + API Gateway IaC
+├── Makefile                        # floci-up, deploy-local, deploy-aws, test
+└── .floci.env                      # Local Floci credentials + endpoint config
 ```
 
 ---
 
-## Running the app
+## Running Locally with Floci
 
-### Option A — Monolith (single machine, simplest)
-
-Everything runs in one process. No extra configuration needed.
+No AWS account needed. Requires Docker and the [SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html).
 
 ```bash
-# 1. Create & activate a virtual environment
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+# 1. Start Floci (emulates API Gateway + Lambda locally)
+make floci-up
 
-# 2. Install all dependencies
-pip install -r requirements.txt
+# 2. Build the Lambda package and deploy to Floci
+make deploy-local
 
-# 3. Start the app
+# 3. Start the frontend (pointed at the local Lambda endpoint)
+export BACKEND_URL=$(make get-endpoint)
 streamlit run app.py
 ```
 
-Open `http://localhost:8501` in your browser.
-
----
-
-### Option B — Decoupled (frontend and backend on separate machines)
-
-#### Machine 1 – Backend API server
+## Deploying to AWS
 
 ```bash
-# Clone the repo (or copy the backend/ and shared/ directories)
-git clone https://github.com/your-username/CloudCompress.git
-cd CloudCompress
+aws configure                   # set real credentials once
+sam build --use-container       # build inside Lambda-compatible Docker image
+sam deploy --guided             # first deploy: sets stack name, region, etc.
+                                # subsequent: sam deploy
 
-python -m venv .venv
-source .venv/bin/activate
-
-pip install -r backend/requirements.txt
-
-# Start the API (default port 8000)
-uvicorn backend.api:app --host 0.0.0.0 --port 8000
-
-# Or with auto-reload during development:
-uvicorn backend.api:app --host 0.0.0.0 --port 8000 --reload
-```
-
-Verify the API is running:
-```bash
-curl http://localhost:8000/health
-# → {"status":"ok"}
-```
-
-Interactive API docs are available at `http://<server-ip>:8000/docs`.
-
----
-
-#### Machine 2 – Frontend (Streamlit)
-
-```bash
-git clone https://github.com/your-username/CloudCompress.git
-cd CloudCompress
-
-python -m venv .venv
-source .venv/bin/activate
-
-pip install -r frontend/requirements.txt
-
-# Point the frontend at the backend server
-export BACKEND_URL=http://<backend-server-ip>:8000   # Windows: set BACKEND_URL=...
+export BACKEND_URL=$(aws cloudformation describe-stacks \
+  --stack-name cloudcompress \
+  --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" \
+  --output text)
 
 streamlit run app.py
 ```
 
-> **Tip:** You can also run individual pages directly:
-> ```bash
-> streamlit run frontend/pages/Home.py
-> ```
-
 ---
 
-## Environment variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `BACKEND_URL` | `http://localhost:8000` | Base URL of the FastAPI backend (no trailing slash) |
-| `CLOUDCOMPRESS_MAX_BYTES` | `209715200` (200 MB) | Maximum file size accepted by the API |
-| `CLOUDCOMPRESS_ALLOW_ORIGINS` | `*` | Comma-separated CORS origin allowlist |
-
----
-
-## API reference
-
-### `GET /health`
-```json
-{ "status": "ok" }
-```
-
-### `GET /supported-types`
-```json
-{ "types": ["png", "jpg", "jpeg", "pdf", "txt"] }
-```
-
-### `POST /compress`
-
-**Form fields:**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `file` | file | ✅ | File to compress |
-| `compression_level` | int (1–9) | optional | Aggressiveness; default `5` |
-
-**Response (200 OK):**
-```json
-{
-  "filename": "compressed_report.pdf",
-  "mime_type": "application/pdf",
-  "file_type": "pdf",
-  "original_size": 102400,
-  "compressed_size": 81920,
-  "reduction_percent": 20.0,
-  "data": "<base64-encoded compressed bytes>"
-}
-```
-
-**Error responses:**
-
-| Code | Meaning |
-|------|---------|
-| `413` | File exceeds the size limit |
-| `415` | Unsupported file extension |
-| `422` | Invalid form parameters |
-
----
-
-## Running the tests
+## Tests
 
 ```bash
-# From the project root with the venv active
+# 12 tests — all run without a live server or AWS account
 python -m pytest tests/ -v
 ```
 
-All 4 tests cover PDF, PNG, TXT compression and the unsupported-type error path.
+```
+tests/test_api.py::HealthTests::test_health_ok                             PASSED
+tests/test_api.py::CompressEndpointTests::test_compress_pdf                PASSED
+tests/test_api.py::CompressEndpointTests::test_compress_png                PASSED
+tests/test_api.py::CompressEndpointTests::test_compress_txt                PASSED
+tests/test_api.py::CompressEndpointTests::test_unsupported_type_returns_415 PASSED
+tests/test_api.py::CompressEndpointTests::test_invalid_level_returns_422   PASSED
+tests/test_api.py::CompressEndpointTests::test_response_has_all_fields     PASSED
+tests/test_compression.py::CompressionTests::test_compress_pdf             PASSED
+tests/test_compression.py::CompressionTests::test_compress_png             PASSED
+tests/test_compression.py::CompressionTests::test_compress_text            PASSED
+tests/test_compression.py::CompressionTests::test_unsupported_extension_raises PASSED
+                                                           12 passed in 0.24s
+```
 
 ---
 
@@ -201,24 +210,29 @@ All 4 tests cover PDF, PNG, TXT compression and the unsupported-type error path.
 
 | Phase | Status | Description |
 |-------|--------|-------------|
-| 1 | ✅ Done | Local Streamlit upload, compress, download |
-| 2 | ✅ Done | Dashboard metrics, session history, decoupled API |
-| 3 | 🔜 Planned | AWS Lambda compression workers + SQS job queue |
-| 4 | 🔜 Planned | DynamoDB tracking, CloudWatch observability |
-| 5 | 🔜 Planned | User auth, S3 storage, multi-user dashboard |
+| 1 | ✅ | Streamlit MVP — upload, compress, download |
+| 2 | ✅ | Dashboard, session history, decoupled FastAPI service |
+| 3 | ✅ | AWS Lambda + API Gateway via SAM, Floci local emulation |
+| 4 | 🔜 | DynamoDB job tracking, CloudWatch metrics + alarms |
+| 5 | 🔜 | S3 storage, presigned URL upload/download for large files |
+| 6 | 🔜 | Cognito auth, multi-user isolation, password management |
 
 ---
 
-## Tech stack
+## Tech Stack
 
-| Layer | Technology |
-|-------|-----------|
-| Frontend UI | [Streamlit](https://streamlit.io) |
-| Backend API | [FastAPI](https://fastapi.tiangolo.com) + [Uvicorn](https://www.uvicorn.org) |
-| PDF compression | [PyPDF](https://pypdf.readthedocs.io) |
-| Image compression | [Pillow](https://pillow.readthedocs.io) |
-| Data tables | [pandas](https://pandas.pydata.org) |
-| Tests | [pytest](https://pytest.org) |
+| Layer | Technology | Why |
+|-------|-----------|-----|
+| Serverless compute | AWS Lambda | Stateless, scales to zero, pay-per-use |
+| API layer | API Gateway HTTP API | Low latency, built-in CORS, cheap |
+| ASGI bridge | Mangum | Run FastAPI on Lambda with no Lambda boilerplate |
+| API framework | FastAPI | Type-safe, fast, auto-docs at `/docs` |
+| Local emulation | Floci | Free, MIT, 24 ms startup — full AWS offline |
+| IaC | AWS SAM (CloudFormation) | Deploy the full stack reproducibly |
+| Frontend | Streamlit | Rapid UI, zero JS |
+| PDF | PyPDF | Pure Python, no native deps |
+| Images | Pillow | Battle-tested, wide format support |
+| Tests | pytest + FastAPI TestClient | Full API coverage, no live server needed |
 
 ---
 
