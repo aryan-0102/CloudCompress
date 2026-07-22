@@ -1,0 +1,19 @@
+# CloudCompress – Frontend service dependencies
+# Install: pip install -r frontend/requirements.txt
+
+# UI framework
+streamlit==1.50.0
+
+# API communication
+requests==2.32.5
+
+# Dashboard / history table
+pandas==2.3.3
+
+# Altair (used internally by Streamlit for charts)
+altair==5.5.0
+
+# Date/time utilities used by pandas
+python-dateutil==2.9.0.post0
+pytz==2026.2
+tzdata==2026.2

@@ -1,0 +1,11 @@
+# CloudCompress – Backend service dependencies
+# Install: pip install -r backend/requirements.txt
+
+# API framework
+fastapi==0.115.14
+uvicorn[standard]==0.35.0
+python-multipart==0.0.20   # required by FastAPI for File/Form uploads
+
+# Compression logic
+pillow==11.3.0
+pypdf==6.13.3
