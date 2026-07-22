@@ -59,6 +59,112 @@ CloudCompress is not just a compression tool — it's a practical demonstration 
 
 ---
 
+## Future Target Architecture: Multi-Region, Multi-AZ High Availability & Redundancy
+
+To scale CloudCompress to enterprise SLA requirements (99.99% availability, zero-downtime multi-region failover, asynchronous event-driven fanout, and global low-latency ingestion), the target production deployment expands into the multi-AZ, multi-region architecture detailed below.
+
+```
+                                  ┌───────────────────────────────┐
+                                  │      GLOBAL TRAFFIC LAYER     │
+                                  │   Route 53 Latency / Health   │
+                                  │      CloudFront Edge CDN      │
+                                  └───────────────┬───────────────┘
+                                                  │
+                      ┌───────────────────────────┴───────────────────────────┐
+                      │                                                       │
+                      ▼                                                       ▼
+      ┌───────────────────────────────┐                       ┌───────────────────────────────┐
+      │   PRIMARY REGION (us-east-1)   │                       │  SECONDARY REGION (us-west-2) │
+      │   Multi-AZ VPC Infrastructure │                       │  Active-Active / Warm Standby │
+      └───────────────┬───────────────┘                       └───────────────┬───────────────┘
+                      │                                                       │
+        ┌─────────────┴─────────────┐                           ┌─────────────┴─────────────┐
+        │                           │                           │                           │
+        ▼                           ▼                           ▼                           ▼
+  ┌───────────┐               ┌───────────┐               ┌───────────┐               ┌───────────┐
+  │ AZ-1a API │               │ AZ-1b API │               │ AZ-2a API │               │ AZ-2b API │
+  │ Gateway   │               │ Gateway   │               │ Gateway   │               │ Gateway   │
+  └─────┬─────┘               └─────┬─────┘               └─────┬─────┘               └─────┬─────┘
+        │                           │                           │                           │
+        ▼                           ▼                           ▼                           ▼
+  ┌───────────┐               ┌───────────┐               ┌───────────┐               ┌───────────┐
+  │ Lambda    │               │ Lambda    │               │ Lambda    │               │ Lambda    │
+  │ Presigned │               │ Presigned │               │ Presigned │               │ Presigned │
+  │ URL Gen   │               │ URL Gen   │               │ URL Gen   │               │ URL Gen   │
+  └─────┬─────┘               └─────┬─────┘               └─────┬─────┘               └─────┬─────┘
+        │                           │                           │                           │
+        └─────────────┬─────────────┘                           └─────────────┬─────────────┘
+                      │ Direct S3 Upload                                      │ Direct S3 Upload
+                      ▼                                                       ▼
+        ┌───────────────────────────┐                           ┌───────────────────────────┐
+        │ S3 Raw Uploads (AZ-1a/b)  │ ════ CROSS-REGION ══════► │ S3 Raw Uploads (AZ-2a/b)  │
+        │ 1-Day Lifecycle Expiry    │ ◄══ REPLICATION (CRR) ═══ │ 1-Day Lifecycle Expiry    │
+        └─────────────┬─────────────┘                           └─────────────┬─────────────┘
+                      │ S3 ObjectCreated Event                                │ S3 ObjectCreated Event
+                      ▼                                                       ▼
+        ┌───────────────────────────┐                           ┌───────────────────────────┐
+        │ SQS Ingestion & Buffer    │                           │ SQS Ingestion & Buffer    │
+        │ + Dead-Letter Queue (DLQ) │                           │ + Dead-Letter Queue (DLQ) │
+        └─────────────┬─────────────┘                           └─────────────┬─────────────┘
+                      │ Trigger (Batched)                                     │ Trigger (Batched)
+                      ▼                                                       ▼
+        ┌───────────────────────────┐                           ┌───────────────────────────┐
+        │ Lambda Worker Pool (PyPDF │                           │ Lambda Worker Pool (PyPDF │
+        │ + Pillow Compression)     │                           │ + Pillow Compression)     │
+        └─────────────┬─────────────┘                           └─────────────┬─────────────┘
+                      │                                                       │
+         ┌────────────┴────────────┐                             ┌────────────┴────────────┐
+         │ Output                  │ Event Fan-Out               │ Output                  │ Event Fan-Out
+         ▼                         ▼                             ▼                         ▼
+  ┌──────────────┐         ┌──────────────┐               ┌──────────────┐         ┌──────────────┐
+  │ S3 Processed │         │ SNS Job-Done │               │ S3 Processed │         │ SNS Job-Done │
+  │ Bucket       │         │ Event Bus    │               │ Bucket       │         │ Event Bus    │
+  └──────┬───────┘         └──────┬───────┘               └──────┬───────┘         └──────┬───────┘
+         │                        │                              │                        │
+         │                        ├──────────────┐               │                        ├──────────────┐
+         │                        ▼              ▼               │                        ▼              ▼
+         │                 ┌────────────┐  ┌───────────┐         │                 ┌────────────┐  ┌───────────┐
+         │                 │ Lambda     │  │ Lambda    │         │                 │ Lambda     │  │ Lambda    │
+         │                 │ Audit Log  │  │ SES Email │         │                 │ Audit Log  │  │ SES Email │
+         │                 └─────┬──────┘  └─────┬─────┘         │                 └─────┬──────┘  └─────┬─────┘
+         │                       │               │               │                       │               │
+         └───────────┬───────────┘               ▼               └───────────┬───────────┘               ▼
+                     │                     ┌───────────┐                     │                     ┌───────────┐
+                     │                     │ SES Email │                     │                     │ SES Email │
+                     │                     │ Dispatch  │                     │                     │ Dispatch  │
+                     │                     └───────────┘                     │                     └───────────┘
+                     ▼                                                       ▼
+   ┌───────────────────────────────────┐                   ┌───────────────────────────────────┐
+   │ DynamoDB Jobs Table (us-east-1)   │ ════ GLOBAL ═════►│ DynamoDB Jobs Table (us-west-2)   │
+   │ Hash-Based Dedup + TTL             │ ◄══ TABLES ══════ │ Hash-Based Dedup + TTL             │
+   └───────────────────────────────────┘                   └───────────────────────────────────┘
+```
+
+### High Availability & Redundancy Mechanics
+
+1. **Global Traffic Routing (Route 53 + CloudFront)**:
+   - **DNS Latency Routing**: Directs client HTTP traffic to the nearest geographic AWS Region (`us-east-1` vs `us-west-2`).
+   - **Health Checks & Automatic Failover**: If the primary region API Gateway or Lambda compute degrades, Route 53 shifts 100% of ingress traffic to the secondary region seamlessly.
+
+2. **Decoupled Asynchronous Ingestion (Presigned S3 + SQS)**:
+   - **Bypassing Gateway Limits**: Large raw uploads bypass API Gateway payload limits (6 MB) via presigned S3 URLs generated by lightweight control-plane Lambdas.
+   - **SQS Buffering & Throttling Protection**: S3 `ObjectCreated` notifications push jobs into an SQS queue before reaching compute. This buffers bursty traffic and prevents Lambda concurrency exhaustion.
+   - **Dead-Letter Queue (DLQ)**: Malformed or unprocessable files are routed to a DLQ after 3 retries, firing CloudWatch alarms for operational visibility.
+
+3. **Multi-AZ Compute Worker Isolation**:
+   - Worker Lambdas run across multiple Availability Zones in each region.
+   - Heavy image (Pillow) and document (PyPDF) processing runs in stateless worker containers isolated from control-plane APIs.
+
+4. **Multi-Region Data Sync & Redundancy**:
+   - **DynamoDB Global Tables**: Bi-directional active-active replication ensures job metadata, SHA-256 file hashes, and status lookups are synchronized across regions in near real-time.
+   - **S3 Cross-Region Replication (CRR)**: Raw and processed buckets sync asynchronously across regions for disaster recovery and regional compliance.
+
+5. **Event-Driven Fan-Out (SNS -> SES + Audit)**:
+   - Upon completion, the worker Lambda publishes a `job-completed` payload to an SNS Topic.
+   - Subscribed consumer Lambdas asynchronously dispatch SES email download notifications and write analytics/audit records without blocking the main workflow.
+
+---
+
 ## Key Design Decisions
 
 ### 1. Lambda over EC2 / ECS
