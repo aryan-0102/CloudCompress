@@ -139,6 +139,7 @@ To scale CloudCompress to enterprise SLA requirements (99.99% availability, zero
    │ Hash-Based Dedup + TTL             │ ◄══ TABLES ══════ │ Hash-Based Dedup + TTL             │
    └───────────────────────────────────┘                   └───────────────────────────────────┘
 ```
+<img src = '/Assets/0d601baa-4ba2-4626-b69d-58658d43a469.png'>
 
 ### High Availability & Redundancy Mechanics
 
